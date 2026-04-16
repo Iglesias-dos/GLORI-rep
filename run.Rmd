@@ -1,0 +1,671 @@
+---
+title: "run_R"
+author: "Tsien"
+date: "2026-03-18"
+output: html_document
+---
+
+
+
+# 1.data wrangling
+## meta_data construct
+```{r}
+suppressPackageStartupMessages({
+  library(data.table)
+})
+
+source("/home/yuyu/Desktop/m6A/m6A_analysis/human_m6A_analysis/scripts/R/00_config.R")
+source("/home/yuyu/Desktop/m6A/m6A_analysis/human_m6A_analysis/scripts/R/01_utils_io.R")
+source("/home/yuyu/Desktop/m6A/m6A_analysis/human_m6A_analysis/scripts/R/10_import_standardize.R")
+
+
+```
+
+```{r}
+meta_obj <- initialize_metadata_if_needed()
+res <- standardize_all_samples(
+  sample_sheet_dt = meta_obj$sample_sheet,
+  overwrite = TRUE,
+  build_project_level_tables = TRUE
+)
+```
+
+
+## qc metrics sheet and stage level qc barplot 
+```{r}
+source("/home/yuyu/Desktop/m6A/m6A_analysis/human_m6A_analysis/scripts/R/11_single_sample_qc.R")
+qc_res <- qc_all_samples(
+  sample_sheet_dt = meta_obj$sample_sheet,
+  overwrite = TRUE
+)
+qc_res$summary
+
+source("/home/yuyu/Desktop/m6A/m6A_analysis/human_m6A_analysis/scripts/R/11b_stage_qc_barplot.R")
+
+common_dt <- plot_stage_qc_bars(qc_summary_dt = qc_res$summary)
+
+```
+
+## sample scoring and selection for stage level matrix construction
+```{r}
+suppressPackageStartupMessages({
+  library(data.table)
+  library(ggplot2)
+})
+# 使用standardized 文件路径
+sample_info <- copy(meta_obj$sample_sheet)[, .(
+  stage,
+  sample = sample_id,
+  condition = ifelse(grepl("STM", sample_id, ignore.case = TRUE), "STM", "CTRL"),
+  file = file.path(
+    "/home/yuyu/Desktop/m6A/m6A_analysis/human_m6A_analysis/data_standardized/single_sample",
+    paste0(sample_id, ".standardized.tsv")
+  )
+)]
+
+source("/home/yuyu/Desktop/m6A/m6A_analysis/human_m6A_analysis/scripts/R/11c_stage_sample_scoring.R")
+
+res_11c <- run_11c_stage_sample_scoring(
+  sample_info = sample_info,
+  outdir_tab = file.path(cfg$dir_qc, "sample_scoring"),
+  outdir_fig = file.path(cfg$dir_figures, "qc", "sample_scoring"),
+  stage_colors = cfg$stage_colors,
+  min_common_sites = 30,
+  make_plot = TRUE,
+  base_size = 12
+)
+```
+
+## select goood samples for stage level matrix construction
+```{r}
+source("11d_stage_sample_selection.R")
+
+res_11d <- run_11d_stage_sample_selection(
+  sample_info = sample_info,
+  score_dt = res_11c$score_dt,
+  outdir_tab = file.path(cfg$dir_qc, "sample_selection"),
+  top_n = 3
+)
+
+res_11d$sample_info_selected
+```
+
+## get stage level matrix
+```{r}
+cfg$dir_stage_level <- "/home/yuyu/Desktop/m6A/m6A_analysis/human_m6A_analysis/results/stage_level" 
+source("12_make_stage_level_matrix.R")
+
+res_12 <- run_12_make_stage_level_matrix(
+  sample_info_selected = res_11d$sample_info_selected,
+  outdir_tab = cfg$dir_stage_level,
+  write_matrix = TRUE
+)
+
+saveRDS(
+  res_12,
+  file = file.path(cfg$dir_stage_level, "res_12_stage_level.rds")
+)
+rm(res_11c, res_11d, res_12)
+gc()
+res_12 <- readRDS(
+  file.path(cfg$dir_stage_level, "res_12_stage_level.rds")
+)
+```
+
+
+## pairwise scatter plot图
+```{r}
+source("12_plot_pairwise.R")
+
+make_dt_list_from_long <- function(dt_long_stage) {
+  library(data.table)
+
+  required_cols <- c("site_id", "Ratio", "sample")
+  if (!all(required_cols %in% colnames(dt_long_stage))) {
+    stop("dt_long_stage 必须包含列: site_id, Ratio, sample")
+  }
+
+  if (nrow(dt_long_stage) == 0) {
+    stop("输入数据为空")
+  }
+
+  dt_long_stage <- as.data.table(dt_long_stage)
+
+  dt_split <- split(dt_long_stage, by = "sample", keep.by = FALSE)
+
+  dt_list <- lapply(dt_split, function(x) {
+    x[, .(uni_sites = site_id, Ratio)]
+  })
+
+  dt_list <- dt_list[
+    sapply(dt_list, function(x) any(!is.na(x$Ratio)))
+  ]
+
+  if (length(dt_list) == 0) {
+    stop("没有可用 sample（全部 Ratio 为 NA）")
+  }
+
+  return(dt_list)
+}
+
+run_pairwise_plot_by_stage <- function(
+    res_12,
+    outdir = "/home/yuyu/Desktop/m6A/m6A_analysis/human_m6A_analysis/results/pairwise_plot",
+    condition_filter = NULL,
+    scale_to_percent = FALSE
+) {
+  library(data.table)
+
+  if (!dir.exists(outdir)) {
+    dir.create(outdir, recursive = TRUE)
+  }
+
+  dt_long <- as.data.table(res_12$dt_long)
+
+  if (!all(c("stage", "sample", "site_id", "Ratio") %in% colnames(dt_long))) {
+    stop("res_12$dt_long 必须包含列: stage, sample, site_id, Ratio")
+  }
+
+  if (!is.null(condition_filter)) {
+    if (!"condition" %in% colnames(dt_long)) {
+      stop("dt_long 中没有 condition 列，无法按 condition 筛选")
+    }
+    dt_long <- dt_long[condition == condition_filter]
+  }
+
+  stage_vec <- unique(dt_long$stage)
+  stage_vec <- sort(stage_vec)
+
+  plot_list <- vector("list", length(stage_vec))
+  names(plot_list) <- stage_vec
+
+  for (st in stage_vec) {
+    message("Processing stage: ", st)
+
+    dt_stage <- dt_long[stage == st]
+
+    if (nrow(dt_stage) == 0) {
+      message("Skip empty stage: ", st)
+      next
+    }
+
+    dt_list <- make_dt_list_from_long(dt_stage)
+
+    outfile_prefix <- file.path(outdir, paste0("pairwise_", st))
+
+    p <- plot_pairwise(
+      dt_list = dt_list,
+      outfile_prefix = outfile_prefix,
+      scale_to_percent = scale_to_percent
+    )
+
+    plot_list[[st]] <- p
+  }
+
+  invisible(plot_list)
+}
+
+
+
+plot_res <- run_pairwise_plot_by_stage(
+  res_12 = res_12,
+  outdir = "/home/yuyu/Desktop/m6A/m6A_analysis/human_m6A_analysis/figures/all_pairwise_plot",
+  condition_filter = "CTRL",
+  scale_to_percent = FALSE
+)
+
+
+```
+## 所有样品的交集热图
+```{r}
+make_dt_list_from_long <- function(dt_long_stage) {
+  library(data.table)
+
+  required_cols <- c("site_id", "Ratio", "sample")
+  if (!all(required_cols %in% colnames(dt_long_stage))) {
+    stop("dt_long_stage 必须包含列: site_id, Ratio, sample")
+  }
+
+  if (nrow(dt_long_stage) == 0) {
+    stop("输入数据为空")
+  }
+
+  dt_long_stage <- as.data.table(dt_long_stage)
+
+  dt_split <- split(dt_long_stage, by = "sample", keep.by = FALSE)
+
+  dt_list <- lapply(dt_split, function(x) {
+    x[, .(uni_sites = site_id, Ratio)]
+  })
+
+  dt_list <- dt_list[
+    sapply(dt_list, function(x) any(!is.na(x$Ratio)))
+  ]
+
+  if (length(dt_list) == 0) {
+    stop("没有可用 sample（全部 Ratio 为 NA）")
+  }
+
+  return(dt_list)
+}
+
+
+run_pairwise_plot_across_stages <- function(
+    res_12,
+    stages = c("100", "1k", "1w"),
+    outdir = "/home/yuyu/Desktop/m6A/m6A_analysis/human_m6A_analysis/results/pairwise_plot",
+    prefix = "pairwise_100_1k_1w_all_samples",
+    condition_filter = NULL,
+    scale_to_percent = FALSE
+) {
+  library(data.table)
+
+  if (!dir.exists(outdir)) {
+    dir.create(outdir, recursive = TRUE)
+  }
+
+  dt_long <- as.data.table(res_12$dt_long)
+
+  if (!all(c("stage", "sample", "site_id", "Ratio") %in% colnames(dt_long))) {
+    stop("res_12$dt_long 必须包含列: stage, sample, site_id, Ratio")
+  }
+
+  if (!is.null(condition_filter)) {
+    if (!"condition" %in% colnames(dt_long)) {
+      stop("dt_long 中没有 condition 列，无法按 condition 筛选")
+    }
+    dt_long <- dt_long[condition == condition_filter]
+  }
+
+  dt_sub <- dt_long[stage %in% stages]
+
+  if (nrow(dt_sub) == 0) {
+    stop("筛选后没有数据，请检查 stages 或 condition_filter")
+  }
+
+  message("Stages included: ", paste(sort(unique(dt_sub$stage)), collapse = ", "))
+  message("Samples included: ", paste(sort(unique(dt_sub$sample)), collapse = ", "))
+
+  ## 如果 sample 名在不同 stage 下可能重名，建议把 stage 拼进去
+  dt_sub[, sample := paste(stage, sample, sep = "__")]
+
+  dt_list <- make_dt_list_from_long(dt_sub)
+
+  outfile_prefix <- file.path(outdir, prefix)
+
+  p <- plot_pairwise(
+    dt_list = dt_list,
+    outfile_prefix = outfile_prefix,
+    scale_to_percent = scale_to_percent
+  )
+
+  return(invisible(p))
+}
+
+plot_res_all <- run_pairwise_plot_across_stages(
+  res_12 = res_12,
+  stages = c("100", "1k", "1w"),
+  outdir = "/home/yuyu/Desktop/m6A/m6A_analysis/human_m6A_analysis/figures/all_pairwise_plot",
+  prefix = "pairwise_CTRL_100_1k_1w_all_samples",
+  condition_filter = "CTRL",
+  scale_to_percent = FALSE
+)
+```
+
+
+## 抛去ELSE进行重现性QC分析
+```{r}
+source("13_stage_reproducibility_qc.R")
+# res_repro <- run_stage_reproducibility_qc(
+#   dt_long = res_12$dt_long,
+#   fig_base = "/home/yuyu/Desktop/m6A/m6A_analysis/human_m6A_analysis/figures",
+#   res_base = "/home/yuyu/Desktop/m6A/m6A_analysis/human_m6A_analysis/results",
+#   condition_filter = "CTRL",
+#   else_label = "ELSE",
+#   scale_to_percent = FALSE,
+#   max_venn_sets = 5,
+#   write_tables = TRUE
+# )
+```
+# 2.analysis of transcript (转录本层面分析)
+## 构建txmodel
+```{r}
+## 构建txmodel
+source("14_build_txref.R")
+# res_14 <- run_14_build_txref()
+# str(res_14$txref, max.level = 1)
+txref <- readRDS("/home/yuyu/Desktop/m6A/m6A_analysis/human_m6A_analysis/results/reference/mouse_GRCm39_M33.rds")
+
+```
+## 注释到转录本
+```{r}
+### 数据缩减
+res_12 <- readRDS(file.path(cfg$dir_stage_level, "res_12_stage_level.rds"))
+
+dt_long <- data.table::copy(res_12$dt_long)
+rm(res_12)
+gc()
+dt_long <- dt_long[condition == "CTRL"]
+gc()
+keep_cols <- intersect(
+  c("site_id", "Gene", "Ratio", "AGcov", "Acov", "sample", "stage", "condition"),
+  colnames(dt_long)
+)
+
+dt_long <- dt_long[, ..keep_cols]
+gc()
+
+source("/home/yuyu/Desktop/m6A/m6A_analysis/human_m6A_analysis/scripts/R/15_annotate_sites_to_tx.R")
+res_15_by_stage <- run_15_annotate_sites_to_tx_by_stage(
+  dt_long = dt_long,
+  txref = txref,
+  outdir_base = "/home/yuyu/Desktop/m6A/m6A_analysis/human_m6A_analysis/results/tx_annot",
+  condition_filter = NULL,
+  min_ratio = NULL,
+  use_cache = TRUE,
+  overwrite = FALSE
+)
+```
+
+## Drach QC analysis (进行Drach QC分析)
+```{r}
+source("/home/yuyu/Desktop/m6A/m6A_analysis/human_m6A_analysis/scripts/R/16_drach_qc.R")
+
+res_16 <- run_16_drach_qc(
+  tx_annot_base = "/home/yuyu/Desktop/m6A/m6A_analysis/human_m6A_analysis/results/tx_annot",
+  fig_base = "/home/yuyu/Desktop/m6A/m6A_analysis/human_m6A_analysis/figures/drach_qc",
+  res_base = "/home/yuyu/Desktop/m6A/m6A_analysis/human_m6A_analysis/results/drach_qc",
+  else_label = "ELSE",
+  top_n = 10
+)
+
+head(res_16$count_dt)
+head(res_16$top10_dt)
+print("本函数的绘图部分展示了同一时期的“并集”的sites")
+
+```
+
+## 进行时期的区域分析（要求构建函数时注重可重复利用性，比如其功能是输入一堆gene list 然后输出一个region图）
+```{r}
+source("/home/yuyu/Desktop/m6A/m6A_analysis/human_m6A_analysis/scripts/R/17_region_qc.R")
+
+res_17 <- run_17_region_qc(
+  tx_annot_base = "/home/yuyu/Desktop/m6A/m6A_analysis/human_m6A_analysis/results/tx_annot",
+  fig_base = "/home/yuyu/Desktop/m6A/m6A_analysis/human_m6A_analysis/figures",
+  stage_vec = c("GV", "MII", "L1C", "L2C", "4C", "8C", "MO", "BL"),
+  mode = "union",
+  gene_lists = NULL,
+  thr = 0.1,
+  gene_col = "gene_txmodel",
+  include_none = FALSE,
+  plot_mode = "fraction",
+  write_tables = FALSE,
+  make_metagene = TRUE
+)
+```
+
+# 3.跨时期动态分析
+## 筛选出时期共识位点（至少在两个生物重复中出现的位点）
+```{r}
+library(data.table)
+source("/home/yuyu/Desktop/m6A/m6A_analysis/human_m6A_analysis/scripts/R/00_config.R")
+source("/home/yuyu/Desktop/m6A/m6A_analysis/human_m6A_analysis/scripts/R/01_utils_io.R")
+source("/home/yuyu/Desktop/m6A/m6A_analysis/human_m6A_analysis/scripts/R/18_make_stage_consensus_sites.R")
+res_18 <- run_18_make_stage_consensus_sites(min_reps = 2L)
+```
+
+## 绘图且分析跨时期的位点存在情况（UpSet图、动态变化趋势图等）
+```{r}
+library(data.table)
+library(ggplot2)
+source("/home/yuyu/Desktop/m6A/m6A_analysis/human_m6A_analysis/scripts/R/00_config.R")
+source("/home/yuyu/Desktop/m6A/m6A_analysis/human_m6A_analysis/scripts/R/01_utils_io.R")
+source("/home/yuyu/Desktop/m6A/m6A_analysis/human_m6A_analysis/scripts/R/19_cross_stage_presence.R")
+cfg$stage_levels <- c("GV", "MII", "L1C", "L2C", "4C", "8C", "MO", "BL")
+res_19 <- run_19_cross_stage_presence(
+  stages = c("GV", "MII", "L1C", "L2C", "4C", "8C","MO","BL"),
+  min_reps = 2L
+)
+```
+
+## 多组学联合分析
+## GV -> MII
+```{r}
+source("21_import_xiong_expression.R")
+# 整理ribo和RNA数据
+res_21 <- run_21_import_xiong_expression(
+  xlsx_file   = file.path(cfg$project_root, "data_GSE165782", "Xiong.GSE165782.xlsx"),
+  outdir_tab  = file.path(cfg$project_root, "results", "xiong", "tables"),
+  outdir_rds  = file.path(cfg$project_root, "results", "xiong", "rds"),
+  write_table = TRUE,
+  write_rds   = TRUE
+)
+
+# 整理glori数据到gene水平,统计了site burden （是某个 gene 在某个 stage 中，被保留为高置信共识位点的唯一 site_id 数目。）
+source("22_make_glori_gene_stage_summary.R")
+
+res_22 <- run_22_make_glori_gene_stage_summary(
+  stages = c("GV", "MII", "L1C", "L2C", "4C", "8C", "BL", "MO"),
+  consensus_dir = file.path(cfg$project_root, "results", "stage_consensus", "min_reps_2"),
+  tx_annot_dir  = file.path(cfg$project_root, "results", "tx_annot"),
+  outdir_tab    = file.path(cfg$project_root, "results", "glori_ribo", "tables"),
+  outdir_rds    = file.path(cfg$project_root, "results", "glori_ribo", "rds"),
+  write_table   = TRUE,
+  write_rds     = TRUE
+)
+
+```
+##额外分析：XIEWEI数据的MII的定量和本数据的MII进行对比分析（相关性分析及其热图）
+```{r}
+# data.table 语法
+mii_RNA_dt <- as.data.table(res_21$tab2_wide)[
+  , .SD, .SDcols = patterns("^MII.*_RNA$")
+]
+mii_RNA_dt$Geneid <- res_21$tab2_wide$gene_name
+
+source("addon_30_glori_publicRNA_correlation.R")
+
+res_addon_30 <- run_addon_30_glori_publicRNA_correlation(
+  mii_RNA_dt = mii_RNA_dt,
+  glori_file = "/home/yuyu/Desktop/m6A/m6A_analysis/human_m6A_analysis/data_mii/mouse_mii_batch9_gene_FPKM.txt",
+  outdir = "/home/yuyu/Desktop/m6A/m6A_analysis/human_m6A_analysis/data_mii",
+  cor_method = "spearman"
+)
+```
+## m6A位点的上升/消失是否与RNA变化相关
+```{r}
+# 我当前已经完成 GLORI 与 RIBO-lite（Xiong.GSE165782）在 GV→MII 阶段的第一轮联合整理，并将该阶段的联合中间结果保存在 res_23 中。请在后续分析中把 res_23 视为 GV→MII 联合分析的标准接口对象。
+# 
+# 【一、res_23 的定位】
+# res_23 是一个围绕 GV 与 MII 两个时期构建的联合分析接口，目的是把：
+# 1）RIBO-lite 的 gene-level RNA / RPF / TE 信息
+# 2）GLORI 的 gene-level m6A burden / m6A intensity 信息
+# 统一整理到同一分析框架中，便于后续围绕“m6A lvl 变化与 RNA 动态变化的关系”继续开展分析。
+# 
+# res_23 当前不是最终结论对象，而是一个中间分析接口：
+# - 它已经支持 GV→MII 的描述性分析、分组分析、相关分析、热图输入整理等
+# - 但它本身还不能直接回答因果性问题
+# - 特别是，它不能直接证明“m6A lvl 的变化是否由 RNA 变化引起”，只能作为后续检验该问题的输入基础
+# 
+# 【二、当前问题背景】
+# 当前我特别关注的问题是：
+# 在 GV→MII 转变过程中，观测到的 m6A lvl 变化，是否主要反映了 RNA pool 的动态重构，例如：
+# - 带 m6A 的转录本被相对保留
+# - 不带 m6A 的转录本更容易下降
+# 从而导致 gene-level 的 m6A lvl 看起来上升或下降
+# 
+# 也就是说，我希望后续利用 res_23 去区分：
+# 1）真实的 m6A 强度变化
+# 2）由 RNA abundance 或 RNA pool composition 改变带来的相对富集/稀释效应
+# 
+# 【三、res_23 的分析层级】
+# 在后续讨论中，请明确区分以下层级：
+# 
+# 1）gene-level / gene-stage level
+# res_23 的核心层级是 gene-level，聚焦 GV 与 MII 两个时期。
+# 后续大多数分析都默认在 gene-level 上进行。
+# 
+# 2）site-level
+# GLORI 原始数据本质上仍然是 site-level。
+# 如果后续要更深入讨论 m6A 位点变化，需要回到 site-level 数据，但当前 res_23 主要是 gene-level 接口，而不是最终的 site-level 解析对象。
+# 
+# 3）gene-level change
+# res_23 重点支持的是 GV→MII 的 gene-level 变化分析，包括：
+# - RNA abundance change
+# - RPF / translation change
+# - gene-level m6A burden / intensity change
+# 
+# 【四、res_23 应包含或默认关联的信息】
+# 请把 res_23 理解为围绕 GV 和 MII 构建的联合结果对象，至少应能关联或恢复出以下类型的信息：
+# 
+# A. RIBO-lite 侧（来自 res_21$xiong_stage_expr_long）
+# - gene_name
+# - GV_RNA
+# - MII_RNA
+# - GV_RPF
+# - MII_RPF
+# - GV_TE
+# - MII_TE
+# - log2FC_RNA
+# - log2FC_RPF
+# - log2FC_TE（如有）
+# 
+# B. GLORI 侧（来自 res_22$glori_gene_stage_summary）
+# - GV_has_glori
+# - MII_has_glori
+# - GV_n_consensus_sites
+# - MII_n_consensus_sites
+# - GV_mean_m6A_lvl
+# - MII_mean_m6A_lvl
+# - GV_median_m6A_lvl
+# - MII_median_m6A_lvl
+# - GV_n_5UTR_sites / MII_n_5UTR_sites
+# - GV_n_CDS_sites / MII_n_CDS_sites
+# - GV_n_3UTR_sites / MII_n_3UTR_sites
+# - GV_has_drach_site / MII_has_drach_site
+# 
+# C. 派生变化指标
+# - delta_m6A = MII_mean_m6A_lvl - GV_mean_m6A_lvl
+# - delta_m6A_median = MII_median_m6A_lvl - GV_median_m6A_lvl
+# - delta_n_sites = MII_n_consensus_sites - GV_n_consensus_sites
+# - sum_m6A_lvl_GV / sum_m6A_lvl_MII（如有）
+# - delta_sum_m6A（如有）
+# - RNA change 分组
+# - RPF change 分组
+# - RNA/RPF 四分块标签
+# - m6A fate / detectability fate（如有），例如 GV_only / Shared / MII_only
+# 
+# 【五、当前统计和解释上的核心限制】
+# 请在后续分析中始终记住以下限制：
+# 
+# 1）RNA 本身是动态变量，而不是固定背景
+# GV→MII 过程中，RNA abundance 会发生真实上升或下降，因此不能简单把 RNA 当作恒定背景来解释 m6A lvl 的变化。
+# 
+# 2）gene-level m6A 是聚合指标
+# 当前 gene-level 的 m6A 强度通常是通过 site-level 聚合得到的，例如：
+# - mean_m6A_lvl
+# - median_m6A_lvl
+# - n_consensus_sites
+# 因此它反映的是 gene-level 概括信息，而不是单个位点的独立行为。
+# 
+# 3）观测到的 m6A lvl 变化可能同时混合了两种成分
+# - 修饰强度本身的变化
+# - RNA abundance / composition 变化引起的相对富集或稀释
+# 
+# 4）仅凭相关性或热图，不能直接得出因果结论
+# 后续分析最多可以判断：
+# - m6A lvl 变化是否与 RNA retention 模式相关
+# - 这种关系是否部分支持“带 m6A 转录本相对保留”的解释
+# 但不能直接证明 RNA 变化导致了 m6A 变化，也不能直接证明 m6A 保护 RNA 不降解
+# 
+# 【六、基于 res_23 后续最值得继续推进的问题】
+# 后续请优先围绕以下问题帮助我继续分析：
+# 
+# 1）在 GV→MII 过程中，gene-level 的 delta_m6A 与 log2FC_RNA 是否相关？
+# 2）这种关系是正相关、负相关，还是主要由某些分组驱动？
+# 3）在 RNA_down 的基因内部，GV 时带 m6A 的基因是否下降更少？
+# 4）RNA 变化分层后，不同层中的 delta_m6A、delta_n_sites、m6A detectability fate 是否不同？
+# 5）是否存在一部分基因，在相似 RNA 变化背景下仍表现出异常的 m6A 变化，从而提示独立于 RNA abundance 重塑的修饰变化？
+# 6）RNA/RPF 四分块中，m6A 的变化模式是否存在明显偏向？
+# 7）region burden / motif burden 是否能帮助解释这些现象？
+# 
+# 【七、后续分析时推荐优先使用的思路】
+# 如果基于 res_23 继续分析，请优先考虑以下框架：
+# 
+# A. 分层分析
+# 先按 RNA change 分层，再看 m6A 变化，而不要把所有基因混在一起直接解释。
+# 
+# B. 对照分析
+# 在同类 RNA 变化背景下比较：
+# - GV 有 m6A vs 无 m6A
+# - 高 burden vs 低 burden
+# 以判断 m6A 是否与相对保留相关。
+# 
+# C. 残差/未解释部分分析
+# 把 RNA change 纳入模型后，再看 m6A change 是否仍存在未被解释的部分。
+# 
+# D. 热图仅作为展示，不作为因果证据
+# 热图适合展示 RNA/RPF/m6A 的联动模式，但不能单独回答“m6A 变化是否由 RNA 变化引起”。
+# 
+# 【八、如果我之后要求你继续这部分分析】
+# 请默认把 res_23 当作 GV→MII 联合分析的起点，并优先帮助我：
+# 1）检查 res_23 当前已有字段是否足够
+# 2）明确缺失的关键变量
+# 3）先给出可在当前条件下完成的分析
+# 4）若需要代码，请给出模块化、可运行、与我现有项目结构衔接的 R 脚本
+```
+## 转录翻译，分块分析
+```{r}
+source("24_gv_mii_transcription_translation_blocks.R")
+
+res_24 <- run_24_gv_mii_transcription_translation_blocks(
+  xiong_stage_expr_long = res_21$xiong_stage_expr_long,
+  xiong_rep_expr_long   = res_21$xiong_rep_expr_long,
+  fc_cutoff = 0.5,
+  pseudo = 1e-6,
+  outdir_tab = file.path(cfg$project_root, "results", "gv_mii_blocks", "tables"),
+  outdir_rds = file.path(cfg$project_root, "results", "gv_mii_blocks", "rds"),
+  outdir_fig = file.path(cfg$project_root, "figures", "gv_mii_blocks"),
+  write_table = TRUE,
+  write_rds = TRUE,
+  make_plot = TRUE,
+  heatmap_scale = "row_zscore",
+  cluster_cols = FALSE,
+  show_rownames = FALSE,
+  fontsize_col = 12,
+  fontsize_row = 4,
+  heatmap_width = 5,
+  heatmap_height = 10
+)
+```
+
+```{r}
+source("25_gv_mii_block_m6A_summary.R")
+
+res_25 <- run_25_gv_mii_block_m6A_summary(
+  res24_joint_tbl = res_24$joint_tbl,
+  glori_gene_stage_summary = res_22$glori_gene_stage_summary,
+  tx_annot_base = file.path(cfg$project_root, "results", "tx_annot"),
+  stage_vec = c("GV", "MII"),
+  gene_col_site = c("Gene_input", "gene_name", "gene_txmodel"),
+  outdir_tab = file.path(cfg$project_root, "results", "gv_mii_m6A_blocks", "tables"),
+  outdir_rds = file.path(cfg$project_root, "results", "gv_mii_m6A_blocks", "rds"),
+  outdir_fig = file.path(cfg$project_root, "figures", "gv_mii_m6A_blocks"),
+  write_table = TRUE,
+  write_rds = TRUE,
+  make_plot = TRUE,
+  run_focus_region_qc = FALSE
+)
+```
+
+
+```{r}
+load("/home/yuyu/Desktop/m6A/m6A_analysis/human_m6A_analysis/results/full_analysis_workspace.RData")
+```
+
+
+```{r}
+save.image("/home/yuyu/Desktop/m6A/m6A_analysis/human_m6A_analysis/results/full_analysis_workspace.RData")
+```
+
+

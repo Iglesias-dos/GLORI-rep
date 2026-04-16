@@ -1,0 +1,14 @@
+.Rhistory
+.RData
+.Rproj.user/
+*.Rproj
+*.pdf
+*.png
+*.jpg
+*.jpeg
+*.svg
+*.html
+*.log
+*.out
+*.tmp
+.DS_Store
